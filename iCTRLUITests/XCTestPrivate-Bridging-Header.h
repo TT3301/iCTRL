@@ -8,6 +8,7 @@
 #import "ForegroundApp.h"
 #import "QuiescenceDisabler.h"
 #import "ObjCException.h"
+#import "EventTracer.h"
 
 @interface EarlyURLHook : NSObject
 + (NSArray<NSURL *> *)drainURLs;
@@ -24,6 +25,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithName:(NSString *)name;
 - (void)addPointerEventPath:(XCPointerEventPath *)eventPath;
 - (BOOL)synthesizeWithError:(NSError * _Nullable * _Nullable)error;
+@end
+
+// XCTest's own taps build records this way, with the target app's interface
+// orientation, so testmanagerd can turn the points into the panel's grid. A
+// record made with -initWithName: alone is read as portrait.
+@interface XCSynthesizedEventRecord (ICTRLOrientation)
+- (instancetype)initWithName:(NSString *)name interfaceOrientation:(NSInteger)orientation;
+// The record for one display (an iPhone Duo has two): the display of the
+// target window, as XCTest's own element taps send it.
+- (instancetype)initWithName:(NSString *)name displayID:(unsigned long long)displayID
+        interfaceOrientation:(NSInteger)orientation;
 @end
 
 @interface XCPointerEventPath : NSObject

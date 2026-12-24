@@ -159,6 +159,15 @@ class ActionHandler {
     init(app: XCUIApplication) {
         self.app = app
         self.fastHandler = FastActionHandler(app: app)
+        ForegroundApp.setViewportResolver { [weak self] bid, root, label in
+            guard let self = self else { return nil }
+            return self.resolvePlacement(bundleId: bid, root: root, label: label).dictionary
+        }
+        TouchInjection.detector = { [weak self] in self?.detectTouchRotation() }
+        TouchInjection.orientationProvider = { [weak self] in self?.springboardInterfaceOrientation() ?? 0 }
+        TouchInjection.displayCount = { [weak self] in self?.displays().count ?? 1 }
+        TouchInjection.mainDisplay = { [weak self] in self?.mainDisplayID() }
+        EventTracer.install()
     }
 
     /// The app actually in front, or nil if it can't be told.
@@ -206,6 +215,16 @@ class ActionHandler {
         // Apps the user or a link opened never pass through launch_app; the
         // usual system ones are worth a probe each before giving up.
         for b in Self.commonSystemApps where !candidates.contains(b) { candidates.append(b) }
+        // With a split screen two apps are in the foreground, so being there
+        // doesn't make one the owner of this pid: ask for the pid itself.
+        if displays().count > 1 {
+            let up = windowCards().map(\.bundle)
+            for b in up + candidates.prefix(30).filter({ !up.contains($0) }) where b != springboard {
+                if ForegroundApp.processID(forBundleID: b) == pid { frontByPID[pid] = b; return b }
+            }
+            // Not learned: the pid is still unnamed.
+            return recentApps.first(where: up.contains) ?? up.first
+        }
         for b in candidates.prefix(30) where b != springboard {
             if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground {
                 frontByPID[pid] = b
@@ -251,6 +270,7 @@ class ActionHandler {
     /// candidates when naming the front app by pid.
     private var recentApps: [String] = []
     private func noteOpened(_ bundleId: String) {
+        cardCache = nil
         recentApps.removeAll { $0 == bundleId }
         recentApps.insert(bundleId, at: 0)
         if recentApps.count > 8 { recentApps.removeLast() }
@@ -307,9 +327,51 @@ class ActionHandler {
 
     /// Logical point size of the screen — the coordinate space ALL tap/swipe/drag use.
     /// Fetched once, then cached, to avoid repeated quiescence waits.
+    /// The lit panel's upright size on a device with several displays.
+    /// SpringBoard's frame there can be the other panel's (iPhone Duo open:
+    /// 466x678, the cover, while 951x669 is lit), which squashes screenshots
+    /// and halves every x. nil on other devices, or when it can't be read.
+    private func litPanelFrame() -> CGRect? {
+        guard Thread.isMainThread, displays().count > 1 else { return nil }
+        panelKey = currentPanelKey()
+        panelCheckedAt = nowMonotonic
+        var image: UIImage?
+        _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+        guard let s = image?.size, s.width > 0, s.height > 0 else { return nil }
+        let r = CGRect(x: 0, y: 0, width: s.width.rounded(), height: s.height.rounded())
+        iCTRLUITests.logBuffer.append("🖥 lit panel \(AppViewportResolver.describe(r)) [\(panelKey ?? "?")]")
+        return r
+    }
+
+    private var panelKey: String?
+    private var panelCheckedAt: TimeInterval = -1
+
+    private func currentPanelKey() -> String {
+        displayCache = nil
+        return "display \(mainDisplayID().map(String.init) ?? "?") orientation \(springboardInterfaceOrientation())"
+    }
+
+    /// Whether the phone was folded, opened or turned since the size was read
+    /// (looked at every 2s at most; only with several displays).
+    private func panelChanged() -> Bool {
+        guard Thread.isMainThread, let key = panelKey, nowMonotonic - panelCheckedAt > 2 else { return false }
+        panelCheckedAt = nowMonotonic
+        guard currentPanelKey() != key else { return false }
+        confirmedPlacement = [:]
+        return true
+    }
+
+    private func mainDisplayID() -> UInt64? {
+        let d = displays().first { ($0["main"] as? NSNumber)?.boolValue == true }
+        return (d?["display_id"] as? NSNumber)?.uint64Value
+    }
+
     private var pointSize: CGRect {
-        if let cached = cachedPointSize { return cached }
-        let frame = app.frame
+        if let cached = cachedPointSize, !panelChanged() { return cached }
+        let lit = litPanelFrame()
+        // Never cache SpringBoard's frame where it may be the other panel's.
+        if lit == nil, displays().count > 1 { return cachedPointSize ?? app.frame }
+        let frame = lit ?? app.frame
         // Refuse to cache a compatibility-mode reading. The runner has no launch
         // storyboard, so a size sourced from UIScreen (or an app.frame read
         // before SpringBoard is attached) comes back 320x480 on every device.
@@ -318,11 +380,13 @@ class ActionHandler {
         // exists to prevent. Better to re-read next call than to lock in a lie.
         guard !Self.isCompatibilityModeSize(frame) else {
             iCTRLUITests.logBuffer.append(
-                "⚠️ screen size read as \(Int(frame.width))x\(Int(frame.height)) "
+                "⚠️ screen size read as \(clampedInt(frame.width))x\(clampedInt(frame.height)) "
                 + "(iOS compatibility-mode default) — not caching; retrying on next call")
             return frame
         }
         cachedPointSize = frame
+        ForegroundApp.setScreenSize(frame.size)
+        TouchInjection.screen = frame.size
         return frame
     }
 
@@ -363,6 +427,450 @@ class ActionHandler {
             )
         }
         return nil
+    }
+
+    // MARK: - Split view
+
+    /// Whether `bid` is in front. In split view two apps are, and the front
+    /// one named by the system is only one of them.
+    private func isInFront(_ bid: String) -> Bool {
+        if resolveForegroundBundleId() == bid { return true }
+        if displays().count > 1, windowCards().contains(where: { $0.bundle == bid }) { return true }
+        guard ForegroundApp.splitViewActive() else { return false }
+        return AppState(rawValue: ForegroundApp.appState(forBundleID: bid)) == .foreground
+    }
+
+    /// The part of the screen an app's elements can be seen in: its window in
+    /// split view, else the whole screen.
+    private func visibleArea(of bid: String?) -> CGRect {
+        placement(of: bid)?.pane ?? CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height)
+    }
+
+    /// Where an app is drawn, when some app is in split view; nil full screen,
+    /// where frames are screen points and nothing needs checking.
+    private func placement(of bid: String?) -> AppPlacement? {
+        guard let bid = bid, !bid.isEmpty, bid != "com.apple.springboard", ForegroundApp.splitViewActive(),
+              let d = ForegroundApp.viewport(forBundleID: bid) as? [String: Any] else { return nil }
+        return AppPlacement(dictionary: d)
+    }
+
+    /// Refuses a touch meant for `bid` that would land outside its window, or
+    /// anywhere when its window is unknown. In split view a miss lands in the
+    /// other app, where it can press anything.
+    private func splitRefusal(_ bid: String?, at p: CGPoint, method: String) -> JSONRPCError? {
+        guard let bid = bid, let pl = placement(of: bid), let why = pl.tapRefusal(at: p, app: bid) else { return nil }
+        iCTRLUITests.logBuffer.append("🪟 \(method) refused for \(bid): \(why)")
+        var data: [String: JSONValue] = ["bundle_id": .string(bid), "coordinate_mapping": .string(pl.state)]
+        if let r = pl.pane { data["app_frame"] = Self.rectJSON(r) }
+        return JSONRPCError(code: -32602, message: "\(method): " + why, data: data)
+    }
+
+    /// A live element's frame in screen points. XCTest reports it in the app's
+    /// own coordinates, which in split view need the app's window applied.
+    private func screenFrame(of el: XCUIElement, bundleId: String?) -> CGRect {
+        let f = el.frame
+        guard ForegroundApp.splitViewActive() else { return f }
+        return ForegroundApp.screenRect(f, forBundleID: bundleId ?? ForegroundApp.bundleID(ofElement: el))
+    }
+
+    /// Whether XCTest's own element actions (tap(), press()) would aim right.
+    /// They compute the point from the app's own frames, so in a mapped split
+    /// view they miss exactly as a raw frame would.
+    private func nativeActionsSafe(for bid: String?) -> Bool {
+        guard let pl = placement(of: bid) else { return true }
+        if case .mapped = pl { return false }
+        if case .unresolved = pl { return false }
+        return true
+    }
+
+    static func rectJSON(_ r: CGRect) -> JSONValue {
+        .object(["x": .double(Double(r.minX)), "y": .double(Double(r.minY)),
+                 "width": .double(Double(r.width)), "height": .double(Double(r.height))])
+    }
+
+    /// The last confirmed placement per app, with the root it was found for:
+    /// a later check that the same window is still on screen reuses it
+    /// without reading the screen's text again.
+    private var confirmedPlacement: [String: (root: CGRect, placement: AppPlacement, panes: [CGRect], at: TimeInterval)] = [:]
+
+    /// Where a split-view app is drawn. Called by ForegroundApp when an app's
+    /// root is smaller than the screen and its last placement is stale.
+    /// Window candidates come from SpringBoard's tree and the screenshot; one
+    /// is trusted only once the app's own labels are read (OCR) on screen
+    /// where it would put them. Every candidate and verdict is logged.
+    private func resolvePlacement(bundleId: String, root: CGRect, label: String) -> AppPlacement {
+        guard let screen = cachedPointSize?.size else { return .fullScreen }
+        if let p = AppViewportResolver.classify(root: root, screen: screen) { return p }
+        let t0 = nowMonotonic
+        let head = "🪟 \(bundleId) root \(AppViewportResolver.describe(root))"
+        func log(_ s: String) { iCTRLUITests.logBuffer.append(s) }
+
+        // SpringBoard names each window's app on a foldable: nothing to infer.
+        var springboard: [PaneCandidate] = []
+        if let card = windowCards().first(where: { $0.bundle == bundleId }) {
+            if let p = AppViewportResolver.placement(inCard: card.rect, root: root, screen: screen) {
+                log(String(format: "%@ → %@ in card %@ (%.0fms)", head, p.state, AppViewportResolver.describe(card.rect),
+                           (nowMonotonic - t0) * 1000))
+                return p
+            }
+            springboard.append(PaneCandidate(rect: CGRect(origin: card.rect.origin, size: root.size), label: ""))
+        }
+        var sbWindows = 0
+        if let sb = ForegroundApp.boundedSnapshot(forBundleID: "com.apple.springboard", maxDepth: 12, maxChildren: 40) {
+            var n = 0
+            var t: ObjCBool = false
+            if let body = ForegroundApp.renderBoundedSnapshot(sb, maxDepth: 12, maxElements: 800,
+                                                              nodesWritten: &n, truncated: &t) {
+                springboard += AppViewportResolver.candidates(inTree: body, screen: screen)
+                sbWindows = body.split(separator: "\n").filter { $0.drop { $0 == " " }.hasPrefix("Window,") }.count
+            }
+        }
+
+        // XCUIScreen must be read on the main thread; off it, keep the last
+        // confirmed answer rather than risk a deadlock with a waiting main thread.
+        var cg: CGImage?
+        var shotInfo = "not taken"
+        if Thread.isMainThread {
+            var image: UIImage?
+            _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+            if let img = image {
+                cg = Self.uprightCGImage(img)
+                shotInfo = "\(Int(img.size.width))x\(Int(img.size.height))pt@\(Int(img.scale)) raw "
+                    + "\(img.cgImage?.width ?? 0)x\(img.cgImage?.height ?? 0) orientation \(img.imageOrientation.rawValue)"
+            }
+        }
+        guard let shot = cg else {
+            if let last = confirmedPlacement[bundleId], last.root == root {
+                log("\(head) → reusing last placement (screen not readable off the main thread)")
+                return last.placement
+            }
+            log("\(head) → unresolved: screen not readable off the main thread")
+            return .unresolved("the screen could not be read to locate the window")
+        }
+        let panes = Self.luma(of: shot, screen: screen).map {
+            AppViewportResolver.panes(luma: $0, width: Int(screen.width.rounded()), height: Int(screen.height.rounded()))
+        } ?? []
+
+        // Same root, and the screen is cut the same way as when its window was
+        // confirmed (or that window is still one of the panes): keep it. Apps
+        // that swapped sides look the same to this check, so the text is read
+        // again at least every 30s.
+        if let last = confirmedPlacement[bundleId], last.root == root, nowMonotonic - last.at < 30,
+           let pane = last.placement.pane,
+           panes.contains(where: { AppViewportResolver.overlap($0, pane) > 0.9 })
+            || (!panes.isEmpty && panes.count == last.panes.count
+                && zip(panes, last.panes).allSatisfy { AppViewportResolver.near($0, $1) }) {
+            log(String(format: "%@ → %@ at %@ (window unchanged, %.0fms)", head, last.placement.state,
+                       AppViewportResolver.describe(pane), (nowMonotonic - t0) * 1000))
+            return last.placement
+        }
+
+        // Windows other apps are known to occupy are not this one's.
+        var exclude: [CGRect] = []
+        for (bid, d) in ForegroundApp.allViewports() where bid != bundleId {
+            if let dict = d as? [String: Any], let pl = AppPlacement(dictionary: dict), let r = pl.pane { exclude.append(r) }
+        }
+
+        var ocrMs = 0.0
+        let res = AppViewportResolver.resolve(root: root, screen: screen, appName: label.isEmpty ? nil : label,
+                                              springboard: springboard, screenshotPanes: panes, exclude: exclude) {
+            let o0 = nowMonotonic
+            let labels = self.ownLabels(bundleId: bundleId, root: root)
+            let ocr = Self.ocrBoxes(shot, screen: screen)
+            ocrMs = (nowMonotonic - o0) * 1000
+            return (labels, ocr)
+        }
+        log(String(format: "%@ → %@ [SpringBoard: %d windows, %d pane-sized; screenshot %@: %d panes; text %.0fms; %.0fms]",
+                   head, res.placement.state + (res.placement.pane.map { " at " + AppViewportResolver.describe($0) } ?? ""),
+                   sbWindows, springboard.count, shotInfo, panes.count, ocrMs, (nowMonotonic - t0) * 1000))
+        for line in res.report { log("🪟   " + line) }
+        switch res.placement {
+        case .mapped, .screenSpace: confirmedPlacement[bundleId] = (root, res.placement, panes, nowMonotonic)
+        default: confirmedPlacement[bundleId] = nil
+        }
+        return res.placement
+    }
+
+    /// The app's labelled, on-screen elements in its OWN points. ForegroundApp
+    /// maps nothing while a placement is being resolved, so this snapshot
+    /// comes back raw.
+    private func ownLabels(bundleId: String, root: CGRect) -> [TextBox] {
+        guard let snap = ForegroundApp.boundedSnapshot(forBundleID: bundleId, maxDepth: Self.defaultMaxDepth,
+                                                       maxChildren: Self.childrenLadder[0]) else { return [] }
+        var n = 0
+        var t: ObjCBool = false
+        guard let body = ForegroundApp.renderBoundedSnapshot(snap, maxDepth: Self.defaultMaxDepth, maxElements: 1500,
+                                                             visibleRect: CGRect(origin: .zero, size: root.size),
+                                                             nodesWritten: &n, truncated: &t) else { return [] }
+        return Self.screenTexts(body).map { TextBox(text: $0.text, rect: $0.frame, type: $0.type) }
+    }
+
+    /// Text on screen, in screen points.
+    private static func ocrBoxes(_ cg: CGImage, screen: CGSize) -> [TextBox] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        do { try VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([request]) } catch { return [] }
+        return (request.results ?? []).compactMap { obs in
+            guard let top = obs.topCandidates(1).first, top.confidence >= 0.3 else { return nil }
+            // Vision's origin is bottom-left; points are top-left.
+            let b = obs.boundingBox
+            return TextBox(text: top.string, rect: CGRect(x: b.minX * screen.width, y: (1 - b.maxY) * screen.height,
+                                                          width: b.width * screen.width, height: b.height * screen.height))
+        }
+    }
+
+    /// A screenshot as an upright CGImage. XCUIScreen hands back the panel's
+    /// buffer plus an orientation flag — on an iPhone Duo's inner display the
+    /// buffer is landscape — and `cgImage` ignores the flag: drawn or read as
+    /// is, the screen comes out turned 90°. Upright images pass through.
+    static func uprightCGImage(_ image: UIImage) -> CGImage? {
+        guard let cg = image.cgImage else { return nil }
+        if image.imageOrientation == .up { return cg }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }.cgImage
+    }
+
+    /// How the panel's native grid is turned against the upright screen, read
+    /// off a capture: its raw buffer against the same capture drawn upright.
+    /// Touch injection uses the native grid, so taps are turned the same way.
+    private func detectTouchRotation() -> (TouchRotation, String)? {
+        guard cachedPointSize != nil else { return nil }
+        var image: UIImage?
+        _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
+        guard let img = image, let raw = img.cgImage else { return nil }
+        let ui = UIScreen.main
+        let sb = pointSize
+        var info = "SpringBoard frame \(AppViewportResolver.describe(sb)), UIScreen bounds \(AppViewportResolver.describe(ui.bounds)) "
+            + "native \(AppViewportResolver.describe(ui.nativeBounds)) scale \(ui.scale)/\(ui.nativeScale), "
+            + "device orientation \(XCUIDevice.shared.orientation.rawValue), SpringBoard interface orientation \(TouchInjection.orientation), "
+            + "capture \(Int(img.size.width))x\(Int(img.size.height))pt@\(Int(img.scale)), raw \(raw.width)x\(raw.height), "
+            + "image orientation \(img.imageOrientation.rawValue)"
+        guard img.imageOrientation != .up else {
+            iCTRLUITests.logBuffer.append("👆 touch space: screen (\(info))")
+            return (.none, info)
+        }
+        guard let upright = Self.uprightCGImage(img) else { return (.none, info + ", not turned upright") }
+        func grey(_ cg: CGImage, _ w: Int, _ h: Int) -> [UInt8] {
+            var px = [UInt8](repeating: 0, count: w * h)
+            _ = px.withUnsafeMutableBytes { buf -> Bool in
+                guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            return px
+        }
+        let uw = 60, uh = max(1, Int((60 * Double(upright.height) / Double(upright.width)).rounded()))
+        let quarter = (raw.width > raw.height) != (upright.width > upright.height)
+        let (rw, rh) = quarter ? (uh, uw) : (uw, uh)
+        guard let d = TouchSpace.detect(upright: grey(upright, uw, uh), uw: uw, uh: uh,
+                                        raw: grey(raw, rw, rh), rw: rw, rh: rh) else {
+            return (.none, info + ", no turn fits")
+        }
+        info += String(format: ", panel turned %@ (diff %.1f)", d.rotation.rawValue, d.difference)
+        iCTRLUITests.logBuffer.append("👆 touch space: \(info)")
+        return (d.rotation, info)
+    }
+
+    /// SpringBoard's interface orientation as XCTest reports it
+    /// (UIInterfaceOrientation raw value), 0 when it can't be read.
+    private func springboardInterfaceOrientation() -> Int {
+        var v = 0
+        _ = ObjCException.catching {
+            if let n = self.app.value(forKey: "interfaceOrientation") as? NSNumber { v = n.intValue }
+        }
+        return v
+    }
+
+    /// The screen as one luma byte per point.
+    private static func luma(of cg: CGImage, screen: CGSize) -> [UInt8]? {
+        let w = Int(screen.width.rounded()), h = Int(screen.height.rounded())
+        guard w > 0, h > 0 else { return nil }
+        var px = [UInt8](repeating: 0, count: w * h)
+        let drawn = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                      space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return drawn ? px : nil
+    }
+
+    /// Every app in front and where it is drawn, for device_info.
+    private func appFrames() -> (split: Bool, frames: [JSONValue]) {
+        var bids: [String] = []
+        if let front = resolveForegroundBundleId(), front != "com.apple.springboard" { bids.append(front) }
+        for c in windowCards() where !bids.contains(c.bundle) { bids.append(c.bundle) }
+        for b in recentApps.prefix(8) where !bids.contains(b) && b != "com.apple.springboard" {
+            if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground { bids.append(b) }
+        }
+        var split = false
+        var out: [JSONValue] = []
+        for bid in bids {
+            // Read afresh — device_info is where a caller learns the layout —
+            // unless the app's tree is known to be slow: device_info must not
+            // hang on it.
+            if isSlowTree(bid) {
+                out.append(.object(["bundle_id": .string(bid), "coordinate_mapping": .string("unknown"),
+                                    "reason": .string("accessibility tree too slow to read right now")]))
+                continue
+            }
+            guard let d = ForegroundApp.viewport(forBundleID: bid) as? [String: Any],
+                  let pl = AppPlacement(dictionary: d) else { continue }
+            var o: [String: JSONValue] = ["bundle_id": .string(bid), "coordinate_mapping": .string(pl.state)]
+            // Which display the app's windows are on: on an iPhone Duo a touch
+            // record without it goes to the main (cover) display.
+            if bids.count > 1 || pl != .fullScreen || displays().count > 1,
+               let t = ForegroundApp.displayTarget(forBundleID: bid, appPoint: .zero) as? [String: Any] {
+                if let d = t["display_id"] as? NSNumber { o["window_display_id"] = .double(d.doubleValue) }
+                if let n = t["notes"] as? String { o["windows"] = .string(n) }
+                if let r = t["orientation"] as? NSNumber { o["interface_orientation"] = .int(r.intValue) }
+            }
+            switch pl {
+            case .fullScreen:
+                o["frame"] = Self.rectJSON(CGRect(origin: .zero, size: pointSize.size))
+            case .screenSpace(let r):
+                split = true
+                o["frame"] = Self.rectJSON(r)
+            case .mapped(let v, let source):
+                split = true
+                o["frame"] = Self.rectJSON(v.screenRect)
+                o["app_width"] = .double(Double(v.appSize.width))
+                o["app_height"] = .double(Double(v.appSize.height))
+                o["scale_x"] = .double((v.scaleX * 1000).rounded() / 1000)
+                o["scale_y"] = .double((v.scaleY * 1000).rounded() / 1000)
+                o["source"] = .string(source)
+            case .unresolved(let why):
+                split = true
+                o["reason"] = .string(why)
+            }
+            out.append(.object(o))
+        }
+        return (split || bids.count > 1, out)
+    }
+
+    // MARK: - Display routing
+
+    private var displayCache: (list: [[String: Any]], at: TimeInterval)?
+
+    /// XCTest's displays, re-read every 30s. Two on an iPhone Duo.
+    private func displays() -> [[String: Any]] {
+        if let c = displayCache, nowMonotonic - c.at < 30 { return c.list }
+        let list = (ForegroundApp.displayInventory() as? [[String: Any]]) ?? []
+        displayCache = (list, nowMonotonic)
+        iCTRLUITests.logBuffer.append("🖥 displays: " + (list.isEmpty ? "none listed" : list.map { d in
+            "\(d["display_id"] ?? "?")" + ((d["main"] as? Bool) == true ? " (main)" : "") + " @\(d["scale"] ?? "?")x"
+        }.joined(separator: ", ")))
+        return list
+    }
+
+    private var cardCache: (list: [(bundle: String, rect: CGRect)], at: TimeInterval)?
+
+    /// The app windows on screen as SpringBoard lists them (foldables only;
+    /// empty elsewhere and when it lists none). Reading its tree takes about a
+    /// second, so the answer is kept briefly and dropped by what moves windows:
+    /// opening apps, going home, drags.
+    private func windowCards() -> [(bundle: String, rect: CGRect)] {
+        if let c = cardCache, nowMonotonic - c.at < 5 { return c.list }
+        guard displays().count > 1, let screen = cachedPointSize?.size else { return [] }
+        let t0 = nowMonotonic
+        var list: [(bundle: String, rect: CGRect)] = []
+        if let sb = ForegroundApp.boundedSnapshot(forBundleID: "com.apple.springboard", maxDepth: 9, maxChildren: 40) {
+            var n = 0
+            var t: ObjCBool = false
+            if let body = ForegroundApp.renderBoundedSnapshot(sb, maxDepth: 9, maxElements: 800, nodesWritten: &n, truncated: &t) {
+                let turn = TouchInjection.turn(forInterfaceOrientation: springboardInterfaceOrientation())
+                list = AppViewportResolver.cards(inTree: body, screen: screen, turn: turn)
+            }
+        }
+        cardCache = (list, nowMonotonic)
+        iCTRLUITests.logBuffer.append(String(format: "🪟 cards: %@ (%.0fms)", list.isEmpty ? "none"
+            : list.map { "\($0.bundle) \(AppViewportResolver.describe($0.rect))" }.joined(separator: ", "),
+            (nowMonotonic - t0) * 1000))
+        return list
+    }
+
+    /// The app drawn at screen point `p` in split view, from known placements.
+    private func appDrawn(at p: CGPoint) -> String? {
+        for (bid, d) in ForegroundApp.allViewports() {
+            guard let dict = d as? [String: Any], let pl = AppPlacement(dictionary: dict), let r = pl.pane,
+                  r.insetBy(dx: -1, dy: -1).contains(p) else { continue }
+            return bid
+        }
+        return nil
+    }
+
+    /// A tap meant for app `bid` at screen point `p`, sent as XCTest's own
+    /// element taps are on a device with several displays: to the display of
+    /// the app's window, at the point XCTest turns for it from the app's own
+    /// coordinates. nil = routing doesn't apply; send the usual way.
+    private func routedTap(bid: String?, at p: CGPoint) -> ([String: JSONValue]?, JSONRPCError?)? {
+        let mode = TouchInjection.mode
+        guard mode == .display else { return nil }
+        guard let bid = bid, !bid.isEmpty, bid != "com.apple.springboard" else { return nil }
+        let ap = placement(of: bid)?.viewport?.toApp(p) ?? p
+        var line = "🖥 \(bid) tap (\(clampedInt(p.x)),\(clampedInt(p.y))) app (\(clampedInt(ap.x)),\(clampedInt(ap.y)))"
+        guard let t = ForegroundApp.displayTarget(forBundleID: bid, appPoint: ap) as? [String: Any] else {
+            iCTRLUITests.logBuffer.append(line + " → no app; sent the usual way")
+            return nil
+        }
+        if let n = t["notes"] as? String, !n.isEmpty { line += " [\(n)]" }
+        // Not the window's own display_id: an iPhone Duo's apps keep naming the
+        // cover (1) while they are drawn on the open panel (2).
+        guard let did = mainDisplayID() ?? (t["display_id"] as? NSNumber)?.uint64Value else {
+            iCTRLUITests.logBuffer.append(line + " → no window names a display; sent the usual way")
+            return nil
+        }
+        let orientation = (t["orientation"] as? NSNumber)?.intValue ?? 1
+        var q = p
+        if let x = (t["screen_point_x"] as? NSNumber)?.doubleValue, let y = (t["screen_point_y"] as? NSNumber)?.doubleValue {
+            q = CGPoint(x: x, y: y)
+            line += " XCTest screenPoint (\(clampedInt(x)),\(clampedInt(y)))"
+        } else if let x = (t["x"] as? NSNumber)?.doubleValue, let y = (t["y"] as? NSNumber)?.doubleValue {
+            q = CGPoint(x: x, y: y)
+        } else {
+            line += " no screenPoint (\(t["screen_point_error"] ?? "none")), transform failed (\(t["transform_error"] ?? "?")), screen point used"
+        }
+        if let e = t["transform_error"] { line += " [transform: \(e)]" }
+        iCTRLUITests.logBuffer.append(line + " → display \(did) orientation \(orientation) at (\(clampedInt(q.x)),\(clampedInt(q.y)))")
+        let pid = ForegroundApp.processID(forBundleID: bid)
+        return fastHandler.routedTap(screen: p, injected: q, displayID: did, orientation: orientation, targetPID: pid)
+    }
+
+    /// Apps that host the agent itself and sit beside the target in split
+    /// view: watched by the split probe even when iCTRL never launched them.
+    private static let hostApps = ["com.openminis.app"]
+
+    /// What each app in front shows, by its labels — compared before and
+    /// after a touch in split view to tell which side reacted.
+    private func splitProbe() -> [String: (hash: Int, labels: Int)] {
+        var bids = Set<String>()
+        for (bid, d) in ForegroundApp.allViewports() {
+            if let dict = d as? [String: Any], (dict["state"] as? String) != "full_screen" { bids.insert(bid) }
+        }
+        if let f = resolveForegroundBundleId() { bids.insert(f) }
+        for b in Self.hostApps + recentApps.prefix(6) where !bids.contains(b) {
+            if AppState(rawValue: ForegroundApp.appState(forBundleID: b)) == .foreground { bids.insert(b) }
+        }
+        var out: [String: (hash: Int, labels: Int)] = [:]
+        for bid in bids where bid != "com.apple.springboard" && !isSlowTree(bid) {
+            guard let snap = ForegroundApp.boundedSnapshot(forBundleID: bid, maxDepth: 14, maxChildren: 20) else { continue }
+            var n = 0
+            var t: ObjCBool = false
+            guard let body = ForegroundApp.renderBoundedSnapshot(snap, maxDepth: 14, maxElements: 300,
+                                                                 nodesWritten: &n, truncated: &t) else { continue }
+            let labels = Self.screenTexts(body).map(\.text)
+            out[bid] = (labels.joined(separator: "|").hashValue, labels.count)
+        }
+        return out
     }
 
     /// A compact hint object attached to spatial-action responses so the model
@@ -495,6 +1003,13 @@ class ActionHandler {
         // front back to the app — that's not the action switching apps.
         let alertBefore = pidBefore > 0 && systemAlertUp()
         let pageCheck = blind ? samePageCheck(before: baseline, typing: method == "type" || method == "clear_text") : nil
+
+        // Split view: which side reacts to a touch, read from both trees.
+        // Two tree reads per app, seconds in all: only for the touch-space experiments.
+        let probeBefore = TouchInjection.mode != .auto && Self.pointTapMethods.contains(method)
+            && ForegroundApp.splitViewActive() ? splitProbe() : nil
+        // These move windows (the divider, the app switcher).
+        if ["drag", "home", "swipe"].contains(method) { cardCache = nil }
 
         readLaps = []
         var result = dispatchInner(method: method, cmd: cmd)
@@ -695,6 +1210,33 @@ class ActionHandler {
                     "opened it). Read before going on; activate_app returns to the previous app." + old)
                 result = (data, result.1)
             }
+        }
+
+        // What the touch actually carried (EventTracer): XCTest's own taps and
+        // the runner's, side by side in the log.
+        for line in EventTracer.drainLines() { iCTRLUITests.logBuffer.append("🧬 " + line) }
+        if Self.pointTapMethods.contains(method), !TouchInjection.lastWasNative, var data = result.0,
+           case .object(let st)? = data["settle"], case .bool(false)? = st["screen_changed"] {
+            data["touch_may_be_dropped"] = .bool(true)
+            let hint = "Nothing on screen changed after this synthesized touch. On some devices (iPhone Duo) the system " +
+                "drops synthesized touches while XCTest's own taps get through: try config{touch_space:\"xctest\"}."
+            if case .string(let old)? = data["hint"] { data["hint"] = .string(hint + " " + old) } else { data["hint"] = .string(hint) }
+            result = (data, result.1)
+        }
+        if let before = probeBefore, var data = result.0 {
+            let after = splitProbe()
+            var o: [String: JSONValue] = [:]
+            for bid in Set(before.keys).union(after.keys) {
+                switch (before[bid], after[bid]) {
+                case let (b?, a?): o[bid] = .string(b.hash == a.hash ? "unchanged" : "changed (\(b.labels)→\(a.labels) labels)")
+                case (nil, _?): o[bid] = .string("appeared")
+                default: o[bid] = .string("not read after")
+                }
+            }
+            data["split_probe"] = .object(o)
+            iCTRLUITests.logBuffer.append("🪟 \(method) split probe: " + o.sorted { $0.key < $1.key }
+                .map { "\($0.key) \($0.value.stringValue ?? "")" }.joined(separator: ", "))
+            result = (data, result.1)
         }
 
         // After the settle hint, so this one — the more important — reads first.
@@ -902,7 +1444,7 @@ class ActionHandler {
     private func offAlertButtons(x: Double, y: Double) -> JSONRPCError? {
         let buttons = alertButtons()
         guard !buttons.isEmpty, !buttons.contains(where: { $0.frame.contains(CGPoint(x: x, y: y)) }) else { return nil }
-        let list = buttons.map { "'\($0.label)' at (\(Int($0.frame.midX)),\(Int($0.frame.midY)))" }
+        let list = buttons.map { "'\($0.label)' at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY)))" }
             .joined(separator: ", ")
         return JSONRPCError(code: -32602, message:
             "A system alert is up and (\(Int(x)),\(Int(y))) is on none of its buttons — not tapped, so a " +
@@ -1360,7 +1902,8 @@ class ActionHandler {
         // since every tap the client sends is computed against these numbers.
         let frame = pointSize
         let s = scale
-        let result: [String: JSONValue] = [
+        let layout = appFrames()
+        var result: [String: JSONValue] = [
             "device_name": .string(device.name),
             "model": .string(device.model),
             "system_version": .string(device.systemVersion),
@@ -1408,12 +1951,12 @@ class ActionHandler {
             "coordinate_space": .string("points"),
             "hint": .string(
                 "All tap/swipe/drag/long_press coordinates are in POINTS, range " +
-                "x∈[0,\(Int(frame.width))] y∈[0,\(Int(frame.height))]. " +
+                "x∈[0,\(clampedInt(frame.width))] y∈[0,\(clampedInt(frame.height))]. " +
                 "screen_scale (\(s)) is the PANEL's ratio — do NOT divide screenshot pixels by it. " +
                 "A screenshot defaults to scale 2 (\(Int(frame.width * 2))×\(Int(frame.height * 2)) px), " +
                 "so dividing by \(s) would put a tap far off target. Always read `scale` from the " +
                 "screenshot response itself and use point = pixel / that scale. " +
-                "Bottom tab bars sit above the home-indicator safe area (~y \(Int(frame.height) - 60)–\(Int(frame.height) - 20))."
+                "Bottom tab bars sit above the home-indicator safe area (~y \(clampedInt(frame.height) - 60)–\(clampedInt(frame.height) - 20))."
             ),
             // Live device health. This is the call /remote polls for its status
             // overlay, and the documented home for these metrics — they were
@@ -1421,6 +1964,30 @@ class ActionHandler {
             // tap/swipe responses and so never reached a plain device_info.
             "system": .object(systemMetrics()),
         ]
+        // Split view: each app in front and where it is drawn. The fields
+        // above stay the whole screen — the space taps and screenshots use.
+        TouchInjection.refresh()
+        result["touch_space"] = .object(["mode": .string(TouchInjection.mode.rawValue),
+                                         "injected_as": .string(TouchInjection.spaceName),
+                                         "springboard_interface_orientation": .int(TouchInjection.orientation),
+                                         "displays": .array(displays().map { d in
+                                             .object(d.mapValues { v -> JSONValue in
+                                                 // NSNumber(1) bridges to Bool too: test the real type.
+                                                 if let n = v as? NSNumber {
+                                                     return CFGetTypeID(n) == CFBooleanGetTypeID() ? .bool(n.boolValue) : .double(n.doubleValue)
+                                                 }
+                                                 return .string("\(v)")
+                                             })
+                                         }),
+                                         "geometry": .string(TouchInjection.detail)])
+        result["split_screen"] = .bool(layout.split)
+        result["app_frames"] = .array(layout.frames)
+        if layout.split {
+            result["split_hint"] = .string(
+                "Split view: coordinates stay whole-screen points (as screenshots). Frames from find_element/page_source " +
+                "are converted to them; pass bundle_id to read or tap one side. A tap aimed at an app's element outside " +
+                "its window is refused, not sent to the other app.")
+        }
         return (result, nil)
     }
 
@@ -1509,7 +2076,7 @@ class ActionHandler {
             "height": .double(frame.height),
             "hint": .string(
                 "This image is \(Int(targetPixelW))×\(Int(targetPixelH)) PIXELS at scale \(targetScale). " +
-                "tap/swipe coordinates are in POINTS (\(Int(frame.width))×\(Int(frame.height))). " +
+                "tap/swipe coordinates are in POINTS (\(clampedInt(frame.width))×\(clampedInt(frame.height))). " +
                 "Convert a pixel location (px,py) in THIS image to a tap point with: " +
                 "x = px / \(targetScale), y = py / \(targetScale)."
             ),
@@ -1591,7 +2158,7 @@ class ActionHandler {
         let s = pointSize
         let onScreen = f.width > 0 && f.height > 0 && f.midX >= 0 && f.midX <= s.width
             && f.midY >= 0 && f.midY <= s.height
-        let at = "(\(Int(f.midX)),\(Int(f.midY)))"
+        let at = "(\(clampedInt(f.midX)),\(clampedInt(f.midY)))"
         guard onScreen else {
             return "it is off-screen at \(at). Scroll it into view (scroll_to_element), then retry."
         }
@@ -1651,7 +2218,8 @@ class ActionHandler {
     private func resolveRefForAction(_ refId: String) -> (XCUIElement?, JSONRPCError?) {
         let (resolved, err) = resolveRef(refId)
         guard let el = resolved else { return (nil, err) }
-        if !el.safeIsHittable, let why = notHittableAdvice(label: el.label, frame: el.frame) {
+        if !el.safeIsHittable,
+           let why = notHittableAdvice(label: el.label, frame: screenFrame(of: el, bundleId: refStore[refId]?.bundleId)) {
             return (nil, JSONRPCError(code: -32602, message: "Element for ref '\(refId)' can't be tapped: " + why, data: nil))
         }
         return (el, nil)
@@ -1691,28 +2259,47 @@ class ActionHandler {
             if let b = buttons.first(where: { $0.label == want }) ?? buttons.first(where: { $0.label.contains(want) }) {
                 let r = fastHandler.fastTap(x: b.frame.midX, y: b.frame.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped ref \(refId) ('\(b.label)') at (\(Int(b.frame.midX)),\(Int(b.frame.midY)))")], nil)
+                return (["message": .string("Tapped ref \(refId) ('\(b.label)') at (\(clampedInt(b.frame.midX)),\(clampedInt(b.frame.midY)))")], nil)
             }
         }
         // A ref re-found in ONE capped walk, tapped at its frame. The live
         // route below costs ~5 whole-app walks (exists, hittable, frame,
         // label, type) — ~0.1s each on a light app, seconds each on a heavy
         // one, where a walk can also time out and be retried.
-        if cmd.fast != false, let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
-           let bid = ref.bundleId, bid != "com.apple.springboard", resolveForegroundBundleId() == bid,
+        if cmd.fast != false, !TouchInjection.useNative(), let refId = cmd.ref, let ref = refStore[refId], nowMonotonic - ref.createdAt <= Self.refTTL,
+           let bid = ref.bundleId, bid != "com.apple.springboard", isInFront(bid),
            let hit = boundedRefHit(ref) {
             let f = hit.frame
             let (cx, cy) = humanizedPoint(in: f)
+            if let err = splitRefusal(bid, at: CGPoint(x: cx, y: cy), method: "tap") { return (nil, err) }
             if let err = alertRaisedBeforeTouch() { return (nil, err) }
             if [.textField, .searchField, .secureTextField, .textView].contains(hit.elementType) {
                 lastKeyboardSeen = (bid, nowMonotonic)
             }
             tapTargetFrame = f
             lastTapTarget = (hit.label, bid, nowMonotonic)
-            let r = fastHandler.fastTap(x: cx, y: cy)
+            let r = routedTap(bid: bid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
             if r.1 == nil {
-                return (["message": .string("Tapped ref \(refId) ('\(hit.label.isEmpty ? hit.identifier : hit.label)') at (\(Int(cx)),\(Int(cy)))")], nil)
+                var out: [String: JSONValue] = ["message": .string("Tapped ref \(refId) ('\(hit.label.isEmpty ? hit.identifier : hit.label)') at (\(Int(cx)),\(Int(cy)))")]
+                out["touch"] = r.0?["touch"]
+                return (out, nil)
             }
+        }
+        // touch_space "xctest": XCTest's own element tap, the reference the
+        // other modes are compared against. Slow — it waits for the app to idle.
+        if TouchInjection.useNative(), let refId = cmd.ref {
+            let (el, err) = resolveRefForAction(refId)
+            if let err = err { return (nil, err) }
+            let label = el!.label
+            if let bid = refStore[refId]?.bundleId, bid != "com.apple.springboard", let e = alertRaisedBeforeTouch() { return (nil, e) }
+            TouchInjection.lastWasNative = true
+            let t0 = nowMonotonic
+            let failed = ObjCException.catching { el!.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
+            iCTRLUITests.logBuffer.append(String(format: "👆 tap ref %@ ('%@') via XCTest element tap, %.0fms%@", refId, label,
+                                                 (nowMonotonic - t0) * 1000, failed.map { " — failed: \($0)" } ?? ""))
+            if let f = failed { return (nil, .serverError("XCTest element tap failed: \(f)")) }
+            return (["message": .string("Tapped ref \(refId) ('\(label)') via XCTest's element tap"),
+                     "touch": .object(["space": .string("xctest")])], nil)
         }
         // Prefer a stable element ref if provided (re-resolves the live element).
         if let refId = cmd.ref {
@@ -1724,28 +2311,36 @@ class ActionHandler {
             // that settling ran ~4s and coincided with the test being torn down.
             // A coordinate synthesized tap is fast (<1s) and doesn't wait.
             // Land a few pt off-center (within the element) so taps look less robotic.
-            let f = el!.frame
+            let refBid = refStore[refId]?.bundleId
+            let f = screenFrame(of: el!, bundleId: refBid)
             let label = el!.label
             let (cx, cy) = humanizedPoint(in: f)
-            if refStore[refId]?.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
+            if let err = splitRefusal(refBid, at: CGPoint(x: cx, y: cy), method: "tap") { return (nil, err) }
+            if refBid != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
             if [.textField, .searchField, .secureTextField, .textView].contains(el!.elementType),
                let bid = refStore[refId]?.bundleId ?? resolveForegroundBundleId() {
                 lastKeyboardSeen = (bid, nowMonotonic)   // its keyboard comes up: page must stay above it
             }
             tapTargetFrame = f
             lastTapTarget = (label, refStore[refId]?.bundleId ?? resolveForegroundBundleId() ?? "", nowMonotonic)
-            let r = fastHandler.fastTap(x: cx, y: cy)
-            if r.1 != nil {
-                // Fallback to element tap only if the synthesized tap failed.
+            let r = routedTap(bid: refBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
+            if let e = r.1 {
+                // Fallback to element tap only if the synthesized tap failed —
+                // and not in split view, where XCTest aims by the app's own frames.
+                guard nativeActionsSafe(for: refBid) else { return (nil, e) }
                 el!.tap()
             }
-            return (["message": .string("Tapped ref \(refId) ('\(label)') at (\(Int(cx)),\(Int(cy)))")], nil)
+            var out: [String: JSONValue] = ["message": .string("Tapped ref \(refId) ('\(label)') at (\(Int(cx)),\(Int(cy)))")]
+            out["touch"] = r.0?["touch"]
+            return (out, nil)
         }
 
         guard let x = cmd.x, let y = cmd.y else {
             return (nil, JSONRPCError(code: -32602, message: "tap requires x and y (in points), or a 'ref' from find_element/scroll_to_element", data: nil))
         }
         if let err = validateCoordinate(x: x, y: y, context: "tap") { return (nil, err) }
+        // bundle_id names the side meant: a point outside that app's window is refused.
+        if let bid = cmd.bundleId, let err = splitRefusal(bid, at: CGPoint(x: x, y: y), method: "tap") { return (nil, err) }
 
         // Fast (event synthesis) is the DEFAULT — it doesn't wait for UI quiescence,
         // which on animation-heavy apps could block for up to 60s. Pass fast:false
@@ -1757,11 +2352,12 @@ class ActionHandler {
             // Sample what sits under the point BEFORE tapping: afterwards the UI
             // may have moved (a keyboard appearing shifts everything up), so a
             // post-tap probe would describe the new layout, not what was hit.
-            let hit = elementUnder(x: x, y: y)
+            let hit = elementUnder(x: x, y: y, bundleId: cmd.bundleId)
             if let err = alertRaisedBeforeTouch(x: x, y: y) { return (nil, err) }
             if case .string(let l)? = hit?["label"] { lastTapTarget = (l, resolveForegroundBundleId() ?? "", nowMonotonic) }
             else { lastTapTarget = nil }
-            var r = fastHandler.fastTap(x: x, y: y)
+            let target = cmd.bundleId ?? appDrawn(at: CGPoint(x: x, y: y)) ?? resolveForegroundBundleId()
+            var r = routedTap(bid: target, at: CGPoint(x: x, y: y)) ?? fastHandler.fastTap(x: x, y: y)
             if var data = r.0 {
                 if var h = hit {
                     if case .string(let note)? = h.removeValue(forKey: "note") { data["hint"] = .string(note) }
@@ -1770,6 +2366,8 @@ class ActionHandler {
                         lastKeyboardSeen = (bid, nowMonotonic)
                     }
                     data["hit"] = .object(h)
+                } else if let note = hitSkipNote {
+                    data["hit_skipped"] = .string(note)
                 } else if hitSkipped {
                     data["hit_skipped"] = .string("This app's accessibility tree is very slow right now, so what " +
                         "sits under the point wasn't checked. Confirm the result with a screenshot.")
@@ -1809,13 +2407,16 @@ class ActionHandler {
             // reason tap(ref:) synthesizes: the native gesture waits for
             // quiescence on both sides — measured 6230ms here, and it timed out
             // hard enough to trip the UI circuit breaker.
-            let f = el!.frame
+            let refBid = refStore[refId]?.bundleId
+            let f = screenFrame(of: el!, bundleId: refBid)
             let label = el!.label
             let (cx, cy) = humanizedPoint(in: f)
+            if let err = splitRefusal(refBid, at: CGPoint(x: cx, y: cy), method: "double_tap") { return (nil, err) }
             let r = fastHandler.fastDoubleTap(x: cx, y: cy)
             if r.1 == nil {
                 return (["message": .string("Double tapped ref \(refId) ('\(label)')")], nil)
             }
+            if let e = r.1, !nativeActionsSafe(for: refBid) { return (nil, e) }
             el!.doubleTap()
             return (["message": .string("Double tapped ref \(refId) ('\(label)') (native)")], nil)
         }
@@ -1852,6 +2453,21 @@ class ActionHandler {
             let (el, err) = resolveRefForAction(refId)
             if let err = err { return (nil, err) }
             let label = el!.label
+            let refBid = refStore[refId]?.bundleId
+            if TouchInjection.panelDisplay() != nil {
+                let f = screenFrame(of: el!, bundleId: refBid)
+                if let err = splitRefusal(refBid, at: CGPoint(x: f.midX, y: f.midY), method: "long_press") { return (nil, err) }
+                return fastHandler.fastLongPress(x: f.midX, y: f.midY, duration: duration)
+            }
+            if !nativeActionsSafe(for: refBid) {
+                // Split view: XCTest would aim by the app's own frame. Press at
+                // the converted centre through the screen-wide coordinate instead.
+                let f = screenFrame(of: el!, bundleId: refBid)
+                if let err = splitRefusal(refBid, at: CGPoint(x: f.midX, y: f.midY), method: "long_press") { return (nil, err) }
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                    .withOffset(CGVector(dx: f.midX, dy: f.midY)).press(forDuration: duration)
+                return (["message": .string("Long pressed ref \(refId) ('\(label)') for \(duration)s at (\(clampedInt(f.midX)),\(clampedInt(f.midY)))")], nil)
+            }
             // Native: a synthesized hold is not recognised as a long press (see
             // the coordinate path below).
             el!.press(forDuration: duration)
@@ -1868,6 +2484,9 @@ class ActionHandler {
         // the chat as an ordinary tap, and on a message bubble no action menu
         // appeared, while the native press at the same point produced the full
         // copy/forward/delete menu. Opt in with fast:true if an app disagrees.
+        if TouchInjection.panelDisplay() != nil {
+            return fastHandler.fastLongPress(x: x, y: y, duration: duration)
+        }
         if cmd.fast == true {
             let r = fastHandler.fastLongPress(x: x, y: y, duration: duration)
             if r.1 == nil {
@@ -3241,6 +3860,12 @@ class ActionHandler {
             usleep(150_000)
             front = resolveForegroundBundleId()
         }
+        // In split view the opened app takes one side, and the system may go on
+        // naming the other as the one in front.
+        if front != bundleId, displays().count > 1 {
+            cardCache = nil
+            if windowCards().contains(where: { $0.bundle == bundleId }) { front = bundleId }
+        }
         var out: [String: JSONValue] = ["message": .string("Activated \(bundleId).")]
         if let front = front { out["foreground_app"] = .string(front) }
         // In front is not yet resumed: the switch animation is still running
@@ -3590,7 +4215,7 @@ class ActionHandler {
                 inBoundedSnapshot: root, query: query,
                 contains: matchMode == "contains",
                 types: Self.typeFilterRaws(type),
-                viewport: CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height),
+                viewport: visibleArea(of: bundleId),
                 maxDepth: Self.defaultMaxDepth) as? [String: Any] else { return nil }
         let raw = r["candidates"] as? [[String: Any]] ?? []
         var hits = raw.compactMap(LocateHit.init)
@@ -3631,12 +4256,13 @@ class ActionHandler {
     /// months, that is routinely a different one. The ordinal picks the same
     /// position; the frame check confirms it, and a short scan recovers when
     /// the tree shifted between the snapshot and now.
-    private func liveElement(for hit: LocateHit, in q: XCUIElementQuery) -> (XCUIElement, Int)? {
+    private func liveElement(for hit: LocateHit, in q: XCUIElementQuery, bundleId: String?) -> (XCUIElement, Int)? {
         let sub = hit.byLabel
             ? q.matching(NSPredicate(format: "label == %@", hit.label))
             : q.matching(identifier: hit.identifier)
         func sameSpot(_ el: XCUIElement) -> Bool {
-            let f = el.frame
+            // hit.frame is in screen points; so must the live frame be.
+            let f = screenFrame(of: el, bundleId: bundleId)
             return abs(f.midX - hit.frame.midX) <= 2 && abs(f.midY - hit.frame.midY) <= 2
         }
         let atOrdinal = sub.element(boundBy: hit.ordinal)
@@ -3844,9 +4470,7 @@ class ActionHandler {
             else { return nil }
             var n = 0
             var t: ObjCBool = false
-            let viewport = cmd.visibleOnly == true
-                ? CGRect(x: 0, y: 0, width: pointSize.width, height: pointSize.height)
-                : CGRect.null
+            let viewport = cmd.visibleOnly == true ? visibleArea(of: bid) : CGRect.null
             guard let text = ForegroundApp.renderBoundedSnapshot(
                     bounded,
                     maxDepth: maxDepth == Int.max ? Self.defaultMaxDepth : maxDepth,
@@ -4133,16 +4757,16 @@ class ActionHandler {
             let win = target.windows.element(boundBy: i)
             // Cheap frame check first — skip offscreen / zero-size / inactive
             // windows so we only pay snapshot cost for windows the user can see.
-            let f = win.frame
+            let f = screenFrame(of: win, bundleId: inspectedBundleId)
             let onScreen = f.width > 1 && f.height > 1
                 && f.minX < screen.width && f.minY < screen.height
                 && f.maxX > 0 && f.maxY > 0
             guard onScreen else { continue }
             // Skip a window that's the same size as the app root (already covered).
             if let appSnap = appSnap,
-               Int(f.width) == Int(appSnap.frame.width),
-               Int(f.height) == Int(appSnap.frame.height),
-               Int(f.minY) == Int(appSnap.frame.minY) {
+               clampedInt(f.width) == clampedInt(appSnap.frame.width),
+               clampedInt(f.height) == clampedInt(appSnap.frame.height),
+               clampedInt(f.minY) == clampedInt(appSnap.frame.minY) {
                 continue
             }
             if let ws = ForegroundApp.safeSnapshot(ofElement: win) as? XCUIElementSnapshot {
@@ -4841,9 +5465,30 @@ class ActionHandler {
     ///
     /// Smallest-containing, because frames nest: the window, a container and a
     /// button can all contain the point, and only the innermost is informative.
-    private func elementUnder(x: Double, y: Double) -> [String: JSONValue]? {
+    private func elementUnder(x: Double, y: Double, bundleId: String? = nil) -> [String: JSONValue]? {
         hitSkipped = false
-        guard let bid = resolveForegroundBundleId() else { return nil }
+        hitSkipNote = nil
+        guard let bid = bundleId ?? resolveForegroundBundleId() else { return nil }
+        // Split view: the tree is only worth checking where this app is drawn.
+        var area = CGRect(origin: .zero, size: pointSize.size)
+        if let pl = placement(of: bid) {
+            switch pl {
+            case .unresolved(let why):
+                hitSkipNote = "Split view: \(bid)'s window couldn't be located (\(why)), so what sits under the point " +
+                    "wasn't checked. The tap went to whatever app is drawn at (\(Int(x)),\(Int(y))) — confirm with a screenshot."
+                return nil
+            case .fullScreen:
+                break
+            case .screenSpace, .mapped:
+                guard let r = pl.pane else { break }
+                guard r.insetBy(dx: -1, dy: -1).contains(CGPoint(x: x, y: y)) else {
+                    hitSkipNote = "Split view: (\(Int(x)),\(Int(y))) is outside \(bid)'s window (x \(clampedInt(r.minX))–\(clampedInt(r.maxX)), " +
+                        "y \(clampedInt(r.minY))–\(clampedInt(r.maxY))), so the tap went to the app drawn there. Pass bundle_id to name the side you mean."
+                    return nil
+                }
+                area = r
+            }
+        }
         // A tap is ~0.1s; this probe is a whole-tree walk. On a slow tree it
         // can turn every tap into many seconds, so skip it there and say so.
         if isSlowTree(bid) { hitSkipped = true; return nil }
@@ -4859,18 +5504,19 @@ class ActionHandler {
                 root, maxDepth: Self.defaultMaxDepth, maxElements: 2000,
                 nodesWritten: &n, truncated: &t) else { return nil }
 
-        return Self.hit(in: body, x: x, y: y, screen: pointSize.size)
+        return Self.hit(in: body, x: x, y: y, area: area)
     }
 
     /// What a tap at (x, y) lands on, from a rendered tree: the smallest
     /// labelled node containing the point — on the top layer when full-screen
     /// layers are stacked.
-    static func hit(in body: String, x: Double, y: Double, screen: CGSize) -> [String: JSONValue]? {
+    static func hit(in body: String, x: Double, y: Double, area: CGRect) -> [String: JSONValue]? {
+        let screen = area.size
         let lines = body.split(separator: "\n")
         // A dialog or login wall drawn as a later full-screen layer covers
         // the page under it, yet the page's controls are still in the tree
         // and "contain" the point: hit would name a control under a captcha.
-        let stack = layerStack(lines, screen: screen)
+        let stack = layerStack(lines, area: area)
         func smallest(in range: Range<Int>) -> (area: Double, type: String, label: String, f: [Double])? {
         var best: (area: Double, type: String, label: String, f: [Double])?
         for line in lines[range] {
@@ -5147,7 +5793,7 @@ class ActionHandler {
             result["close_candidates"] = .array(b.close.map {
                 .object(["label": .string($0.text), "x": .double($0.frame.midX.rounded()), "y": .double($0.frame.midY.rounded())])
             })
-            advice.append("Ways out on screen: " + b.close.map { "'\($0.text)' at (\(Int($0.frame.midX)),\(Int($0.frame.midY)))" }
+            advice.append("Ways out on screen: " + b.close.map { "'\($0.text)' at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY)))" }
                 .joined(separator: ", ") + ".")
         }
         guard !advice.isEmpty else { return }
@@ -5233,12 +5879,14 @@ class ActionHandler {
     /// login wall). In document order the last sibling is drawn on top. Returns
     /// the count and the top layer's first labels, or nil when there is one layer.
     private static func stackedLayers(_ body: String, screen: CGSize) -> (count: Int, labels: [String])? {
-        layerStack(body.split(separator: "\n"), screen: screen).map { ($0.count, $0.labels) }
+        layerStack(body.split(separator: "\n"), area: CGRect(origin: .zero, size: screen)).map { ($0.count, $0.labels) }
     }
 
     /// The same, with the top layer's lines (indices into `lines`).
-    private static func layerStack(_ lines: [Substring], screen: CGSize)
+    /// `area` is the screen, or in split view the app's window.
+    private static func layerStack(_ lines: [Substring], area: CGRect)
         -> (count: Int, labels: [String], top: Range<Int>)? {
+        let screen = area.size, x0 = Double(area.minX), y0 = Double(area.minY)
         func frame(_ l: Substring) -> [Double]? {
             guard let r = l.range(of: "{{") else { return nil }
             let v = l[r.lowerBound...].split(whereSeparator: { !"-0123456789.".contains($0) }).compactMap { Double($0) }
@@ -5268,7 +5916,7 @@ class ActionHandler {
         // Full-screen nodes, grouped by indent: (index, indent).
         var byIndent: [Int: [Int]] = [:]
         for (i, l) in lines.enumerated() {
-            guard let f = frame(l), f[0] <= 1, f[1] <= 1, f[2] >= screen.width - 1, f[3] >= screen.height - 1 else { continue }
+            guard let f = frame(l), f[0] <= x0 + 1, f[1] <= y0 + 1, f[2] >= screen.width - 1, f[3] >= screen.height - 1 else { continue }
             byIndent[l.prefix { $0 == " " }.count, default: []].append(i)
         }
         for indent in byIndent.keys.sorted() {
@@ -5284,7 +5932,7 @@ class ActionHandler {
                     // 27's glass toolbar, table header/footer holders) but
                     // keep their text at the edges.
                     if let s = label(lines[j]), let f = frame(lines[j]),
-                       f[1] + f[3] / 2 > screen.height * 0.25, f[1] + f[3] / 2 < screen.height * 0.75 {
+                       f[1] + f[3] / 2 > y0 + screen.height * 0.25, f[1] + f[3] / 2 < y0 + screen.height * 0.75 {
                         labels.append(s)
                     }
                     j += 1
@@ -6227,7 +6875,7 @@ class ActionHandler {
         // allowed to repeat (their frames overlap by nature) but leaf identity is
         // keyed on type+frame+label.
         let f = s.frame
-        let key = "\(s.elementType.rawValue)|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))|\(s.label)"
+        let key = "\(s.elementType.rawValue)|\(clampedInt(f.minX)),\(clampedInt(f.minY)),\(clampedInt(f.width)),\(clampedInt(f.height))|\(s.label)"
         let isDup = seenFrames.contains(key)
 
         // Mirror the bounded path's viewport culling so visible_only behaves the
@@ -6291,7 +6939,7 @@ class ActionHandler {
         if let v = s.value as? String, !v.isEmpty { parts.append("value: '\(v)'") }
         if !s.identifier.isEmpty { parts.append("id: '\(s.identifier)'") }
         let f = s.frame
-        parts.append("{{\(Int(f.minX)), \(Int(f.minY))}, {\(Int(f.width)), \(Int(f.height))}}")
+        parts.append("{{\(clampedInt(f.minX)), \(clampedInt(f.minY))}, {\(clampedInt(f.width)), \(clampedInt(f.height))}}")
         return parts.joined(separator: ", ")
     }
 
@@ -6457,7 +7105,7 @@ class ActionHandler {
                     "label": .string(hit.label),
                     "visibility": .string(hit.visibility),
                 ]
-                if let (_, idx) = liveElement(for: hit, in: q) {
+                if let (_, idx) = liveElement(for: hit, in: q, bundleId: bundleId) {
                     let ref = makeRef(ElementRef(bundleId: bundleId, match: hit.match, elementType: typeFilter,
                                                  index: idx, createdAt: nowMonotonic))
                     out["ref"] = .string(ref)
@@ -6484,7 +7132,7 @@ class ActionHandler {
                     guard hit.container != nil else {
                         return (nil, JSONRPCError(
                             code: -32602,
-                            message: "'\(hit.label)' exists off to the side at (\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) " +
+                            message: "'\(hit.label)' exists off to the side at (\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) " +
                                 "but not inside a scroll view, so dragging sideways could trigger a row's swipe action " +
                                 "instead. It is on another page/tab — navigate there directly (page_source shows the controls).",
                             data: ["x": .double(hit.frame.midX), "y": .double(hit.frame.midY)]))
@@ -6506,7 +7154,7 @@ class ActionHandler {
                 if aimedStalls >= 2 {
                     return (nil, JSONRPCError(
                         code: -32602,
-                        message: "'\(hit.label)' exists at (\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) but dragging " +
+                        message: "'\(hit.label)' exists at (\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) but dragging " +
                             "toward it does not move the view — it belongs to a part of the UI that scrolling here " +
                             "can't reach (another page, tab, month or collapsed section). Navigate there directly " +
                             "instead; page_source shows the controls for it.",
@@ -6552,10 +7200,10 @@ class ActionHandler {
             message = "Stopped after \(steps) scrolls (\(String(format: "%.1f", nowMonotonic - started))s) to stay inside " +
                 "the call time limit; \(what) not seen yet\(seenEnd). Call scroll_to_element again — it continues " +
                 "from where the view is now" +
-                (lastHit.map { ". It is in the tree at (\(Int($0.frame.midX)),\(Int($0.frame.midY))), so it is reachable" } ?? "") + "."
+                (lastHit.map { ". It is in the tree at (\(clampedInt($0.frame.midX)),\(clampedInt($0.frame.midY))), so it is reachable" } ?? "") + "."
         } else if let hit = lastHit {
             message = "'\(hit.label)' is in the view but still \(hit.visibility) at " +
-                "(\(Int(hit.frame.midX)),\(Int(hit.frame.midY))) after \(steps) scrolls toward it. " +
+                "(\(clampedInt(hit.frame.midX)),\(clampedInt(hit.frame.midY))) after \(steps) scrolls toward it. " +
                 "Raise distance, or call page_source to see what is in the way."
         } else if endedDirections.count >= 2 {
             // Both ends seen: this is a statement about the view, not a search
@@ -6626,7 +7274,7 @@ class ActionHandler {
         }
 
         func result(_ el: XCUIElement, match: ElementRef.Match, index: Int, swipes: Int) -> ([String: JSONValue]?, JSONRPCError?) {
-            let f = el.frame
+            let f = screenFrame(of: el, bundleId: bundleId)
             let ref = makeRef(ElementRef(bundleId: bundleId, match: match, elementType: typeFilter, index: index, createdAt: nowMonotonic))
             return ([
                 "found": .bool(true),
@@ -6748,6 +7396,9 @@ class ActionHandler {
     /// Why the last locate returned coordinates only, when not a slow tree.
     private var coordsOnlyNote: String?
     private var hitSkipped = false
+    /// Why the last tap's hit wasn't checked, when it was for a reason the
+    /// caller must hear (split view), not just a slow tree.
+    private var hitSkipNote: String?
     private func slowTreeNote(_ bid: String?) -> String {
         let ms = bid.flatMap { treeCost[$0] }.map { Int($0 * 1000) } ?? 0
         return "This app's accessibility tree is very slow right now (\(ms)ms per read), so no ref was made — " +
@@ -6905,7 +7556,7 @@ class ActionHandler {
                 let resolved = costly ? (q.matching(best.byLabel
                         ? NSPredicate(format: "label == %@", best.label)
                         : NSPredicate(format: "identifier == %@", best.identifier)).element(boundBy: best.ordinal), best.ordinal)
-                    : liveElement(for: best, in: q)
+                    : liveElement(for: best, in: q, bundleId: bid)
                 if !costly, nowMonotonic - probeAt > 1.0 { liveWalkSlow.insert(bid) }
                 if let (live, idx) = resolved {
                     lastLocateScan = scan
@@ -7328,7 +7979,7 @@ class ActionHandler {
         _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
         let shotMs = (nowMonotonic - shotStart) * 1000
         readFrame = image.flatMap(ScreenSettle.frame(from:))
-        guard let cg = image?.cgImage else { return nil }
+        guard let cg = image.flatMap(Self.uprightCGImage) else { return nil }
 
         let ocrStart = nowMonotonic
         let request = VNRecognizeTextRequest()
@@ -7386,7 +8037,7 @@ class ActionHandler {
         _ = ObjCException.catching { image = XCUIScreen.main.screenshot().image }
         let shotMs = (nowMonotonic - shotStart) * 1000
         readFrame = image.flatMap(ScreenSettle.frame(from:))
-        guard let cg = image?.cgImage else {
+        guard let cg = image.flatMap(Self.uprightCGImage) else {
             return (nil, .serverError("Could not capture the screen for OCR."))
         }
 
@@ -7594,7 +8245,7 @@ class ActionHandler {
         // Live reads are left for the fallback paths, which have no snapshot hit.
         let t0 = nowMonotonic
         let snap = lastLocateScan?.candidates.first
-        let frame = snap?.frame ?? element.frame
+        let frame = snap?.frame ?? screenFrame(of: element, bundleId: cmd.bundleId)
         let elementType = snap?.elementType ?? element.elementType
         let ref = makeRef(ElementRef(bundleId: cmd.bundleId ?? resolveForegroundBundleId(),
                                      match: match, elementType: cmd.elementType, index: index,
@@ -7688,10 +8339,12 @@ class ActionHandler {
             if let err = lastLocateError { return (nil, err) }
             if let hit = slowTreeHit, hit.inView {
                 let f = hit.frame
+                let bid = cmd.bundleId ?? resolveForegroundBundleId()
+                if let err = splitRefusal(bid, at: CGPoint(x: f.midX, y: f.midY), method: cmd.name) { return (nil, err) }
                 tapTargetFrame = f
                 let r = fastHandler.fastTap(x: f.midX, y: f.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(Int(f.midX)),\(Int(f.midY))) from the tree snapshot"),
+                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(clampedInt(f.midX)),\(clampedInt(f.midY))) from the tree snapshot"),
                          "hint": .string(coordsOnlyNote ?? slowTreeNote(cmd.bundleId ?? resolveForegroundBundleId()))], nil)
             }
             return (nil, JSONRPCError(
@@ -7706,7 +8359,8 @@ class ActionHandler {
         // event reports success but the tap never lands (so the automatic
         // fallback below cannot catch it). Slow — quiescence waits on both
         // sides — but reliable.
-        if cmd.fast == false {
+        let targetBid = cmd.bundleId ?? resolveForegroundBundleId()
+        if cmd.fast == false, nativeActionsSafe(for: targetBid) {
             let f = element.frame
             let label = element.label
             if !element.safeIsHittable, let why = notHittableAdvice(label: label, frame: f) {
@@ -7739,11 +8393,11 @@ class ActionHandler {
         // whether the frame read itself can ever be safely dropped.
         var tail: [String] = []
         var ts = nowMonotonic
-        let f = element.frame
+        let f = screenFrame(of: element, bundleId: targetBid)
         tail.append("frame=\(Int((nowMonotonic - ts) * 1000))ms")
         if let sf = lastLocateSnapFrame {
             let stable = abs(sf.midX - f.midX) <= 2 && abs(sf.midY - f.midY) <= 2
-            tail.append(stable ? "stable" : "drift(\(Int(sf.midX)),\(Int(sf.midY))→\(Int(f.midX)),\(Int(f.midY)))")
+            tail.append(stable ? "stable" : "drift(\(Int(sf.midX)),\(Int(sf.midY))→\(clampedInt(f.midX)),\(clampedInt(f.midY)))")
         } else {
             tail.append("no-snap")
         }
@@ -7771,10 +8425,20 @@ class ActionHandler {
         // where synthesized events don't land.
         let (cx, cy) = humanizedPoint(in: f)
         ts = nowMonotonic
+        if let err = splitRefusal(targetBid, at: CGPoint(x: cx, y: cy), method: "find_and_tap") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
-        let synth = fastHandler.fastTap(x: cx, y: cy)
+        if TouchInjection.useNative() {
+            TouchInjection.lastWasNative = true
+            if let f = ObjCException.catching({ element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }) {
+                return (nil, .serverError("find_and_tap: XCTest element tap failed: \(f)"))
+            }
+            return (["message": .string("find_and_tap '\(label.isEmpty ? elementId : label)' via XCTest's element tap"),
+                     "matched": .string(String(describing: match))], nil)
+        }
+        let synth = routedTap(bid: targetBid, at: CGPoint(x: cx, y: cy)) ?? fastHandler.fastTap(x: cx, y: cy)
         let usedNative = synth.1 != nil
+        if let e = synth.1, !nativeActionsSafe(for: targetBid) { return (nil, e) }
         if usedNative { element.tap() }
         tail.append("tap=\(Int((nowMonotonic - ts) * 1000))ms\(usedNative ? "(native)" : "")")
         iCTRLUITests.logBuffer.append("🎯 find_and_tap tail [\(tail.joined(separator: " "))]")
@@ -7800,10 +8464,12 @@ class ActionHandler {
             if let err = lastLocateError { return (nil, err) }
             if let hit = slowTreeHit, hit.inView {
                 let f = hit.frame
+                let bid = cmd.bundleId ?? resolveForegroundBundleId()
+                if let err = splitRefusal(bid, at: CGPoint(x: f.midX, y: f.midY), method: cmd.name) { return (nil, err) }
                 tapTargetFrame = f
                 let r = fastHandler.fastTap(x: f.midX, y: f.midY)
                 if r.1 != nil { return r }
-                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(Int(f.midX)),\(Int(f.midY))) from the tree snapshot"),
+                return (["message": .string("Tapped '\(hit.label.isEmpty ? hit.value : hit.label)' at (\(clampedInt(f.midX)),\(clampedInt(f.midY))) from the tree snapshot"),
                          "hint": .string(coordsOnlyNote ?? slowTreeNote(cmd.bundleId ?? resolveForegroundBundleId()))], nil)
             }
             return (nil, JSONRPCError(
@@ -7813,8 +8479,10 @@ class ActionHandler {
                 data: nil
             ))
         }
-        if !element.safeIsHittable, let why = notHittableAdvice(label: element.label, frame: element.frame) {
-            let f = element.frame
+        let targetBid = cmd.bundleId ?? resolveForegroundBundleId()
+        if !element.safeIsHittable,
+           let why = notHittableAdvice(label: element.label, frame: screenFrame(of: element, bundleId: targetBid)) {
+            let f = screenFrame(of: element, bundleId: targetBid)
             return (nil, JSONRPCError(
                 code: -32602,
                 message: "Element '\(elementId)' can't be tapped: " + why,
@@ -7825,13 +8493,24 @@ class ActionHandler {
         // Tap by synthesized event a few pt off the element's center (fast, no
         // post-event settling, slightly humanized) rather than XCUIElement.tap(),
         // which can run ~4s when the tap navigates and has coincided with teardown.
-        let f = element.frame
+        let f = screenFrame(of: element, bundleId: targetBid)
         let label = element.label
         let (tx, ty) = humanizedPoint(in: f)
+        if let err = splitRefusal(targetBid, at: CGPoint(x: tx, y: ty), method: "tap_element") { return (nil, err) }
         if cmd.bundleId != "com.apple.springboard", let err = alertRaisedBeforeTouch() { return (nil, err) }
         tapTargetFrame = f
-        let r = fastHandler.fastTap(x: tx, y: ty)
-        if r.1 != nil { element.tap() }   // fallback only if synthesized tap failed
+        if TouchInjection.useNative() {
+            TouchInjection.lastWasNative = true
+            if let e = ObjCException.catching({ element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }) {
+                return (nil, .serverError("tap_element: XCTest element tap failed: \(e)"))
+            }
+            return (["message": .string("Tapped element '\(label.isEmpty ? elementId : label)' via XCTest's element tap")], nil)
+        }
+        let r = routedTap(bid: targetBid, at: CGPoint(x: tx, y: ty)) ?? fastHandler.fastTap(x: tx, y: ty)
+        if let e = r.1 {   // fallback only if synthesized tap failed, and never by the app's own frames
+            guard nativeActionsSafe(for: targetBid) else { return (nil, e) }
+            element.tap()
+        }
         return (["message": .string("Tapped element '\(label.isEmpty ? elementId : label)' at (\(Int(tx)),\(Int(ty)))")], nil)
     }
 
@@ -7859,11 +8538,12 @@ class ActionHandler {
             }
             if let error = error { return (nil, error) }
             guard let path = path else { return (nil, .internalError) }
-            let record = XCSynthesizedEventRecord(name: "Continuous Path Drag")
-            let touch = XCPointerEventPath(forTouchAt: path.points[0], offset: 0.0)
+            let record = XCSynthesizedEventRecord.touches("Continuous Path Drag")
+            iCTRLUITests.logBuffer.append(TouchInjection.describe(path.points[0], "drag path from"))
+            let touch = XCPointerEventPath(forTouchAt: TouchInjection.point(path.points[0]), offset: 0.0)
             touch.pressDown(atOffset: 0.0)
             for sample in path.samples {
-                touch.move(to: sample.point, atOffset: sample.offset)
+                touch.move(to: TouchInjection.point(sample.point), atOffset: sample.offset)
             }
             touch.liftUp(atOffset: path.duration + 0.05)
             record.add(touch)
@@ -7881,12 +8561,15 @@ class ActionHandler {
         if let r = cmd.fromRef {
             let (el, err) = resolveRefForAction(r)
             if let err = err { return (nil, err) }
-            fromX = Double(el!.frame.midX); fromY = Double(el!.frame.midY)
+            let f = screenFrame(of: el!, bundleId: refStore[r]?.bundleId)
+            if let err = splitRefusal(refStore[r]?.bundleId, at: CGPoint(x: f.midX, y: f.midY), method: "drag") { return (nil, err) }
+            fromX = Double(f.midX); fromY = Double(f.midY)
         }
         if let r = cmd.toRef {
             let (el, err) = resolveRefForAction(r)
             if let err = err { return (nil, err) }
-            toX = Double(el!.frame.midX); toY = Double(el!.frame.midY)
+            let f = screenFrame(of: el!, bundleId: refStore[r]?.bundleId)
+            toX = Double(f.midX); toY = Double(f.midY)
         }
         guard let fromX = fromX, let fromY = fromY, let toX = toX, let toY = toY else {
             return (nil, JSONRPCError(
@@ -7901,12 +8584,13 @@ class ActionHandler {
 
         let duration = cmd.duration ?? 0.5
 
-        let eventRecord = XCSynthesizedEventRecord(name: "Drag")
+        let eventRecord = XCSynthesizedEventRecord.touches("Drag")
         let startPoint = CGPoint(x: fromX, y: fromY)
         let endPoint = CGPoint(x: toX, y: toY)
-        let eventPath = XCPointerEventPath(forTouchAt: startPoint, offset: 0.0)
+        iCTRLUITests.logBuffer.append(TouchInjection.describe(startPoint, "drag from") + " to (\(Int(toX)),\(Int(toY)))")
+        let eventPath = XCPointerEventPath(forTouchAt: TouchInjection.point(startPoint), offset: 0.0)
         eventPath.pressDown(atOffset: 0.0)
-        eventPath.move(to: endPoint, atOffset: duration)
+        eventPath.move(to: TouchInjection.point(endPoint), atOffset: duration)
         eventPath.liftUp(atOffset: duration + 0.05)
         eventRecord.add(eventPath)
 

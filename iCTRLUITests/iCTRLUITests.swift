@@ -1436,6 +1436,25 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         if let portValue = params?["listen_port"]?.intValue, !(1...65535).contains(portValue) {
             return (nil, JSONRPCError(code: -32602, message: "listen_port must be 1..65535", data: nil))
         }
+        var touchMode: TouchInjection.Mode?
+        if let ts = params?["touch_space"]?.stringValue {
+            guard let m = TouchInjection.Mode(rawValue: ts) else {
+                return (nil, JSONRPCError(code: -32602, message: "touch_space must be auto, screen, cw, ccw or half", data: nil))
+            }
+            touchMode = m
+        }
+        if let m = touchMode {
+            TouchInjection.mode = m
+            Self.logBuffer.append("👆 touch space set to \(m.rawValue)")
+        }
+        for (key, axis) in [("touch_scale_x", 0), ("touch_scale_y", 1)] {
+            guard let v = params?[key]?.doubleValue else { continue }
+            guard v.isFinite, (0.25...4).contains(v) else {
+                return (nil, JSONRPCError(code: -32602, message: "\(key) must be 0.25..4", data: nil))
+            }
+            if axis == 0 { TouchInjection.scaleX = v } else { TouchInjection.scaleY = v }
+            Self.logBuffer.append("👆 \(key) set to \(v)")
+        }
 
         var restartNeeded = false
         var newPort = UInt16(server?.port ?? 8200)
@@ -1566,6 +1585,9 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
         }
 
         var result: [String: JSONValue] = [
+            "touch_space": .string(TouchInjection.mode.rawValue),
+            "touch_scale_x": .double(TouchInjection.scaleX),
+            "touch_scale_y": .double(TouchInjection.scaleY),
             "allow_remote_access": .bool(remoteAccessEnabled),
             "listen_port": .int(Int(newPort)),
             "address": .string("\(address):\(newPort)"),

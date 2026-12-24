@@ -605,6 +605,8 @@ Run the validation/timing tests on a Mac with the Swift toolchain:
 
 ```sh
 ./Scripts/test-continuous-drag.sh
+./Scripts/test-app-viewport.sh     # split-view coordinate mapping
+./Scripts/replay-split-view.sh shot.jpg [page_source.txt]   # replay one device screen offline
 ```
 
 Notable behaviour:
@@ -620,6 +622,25 @@ Notable behaviour:
   read-only methods act on the current foreground to avoid activation stalls.
 - **`config{stop_server:true}`** — shut the service down remotely; paired keys
   persist, so relaunching needs no re-pairing.
+- **Split view** (iPhone Duo, iPad; capability `split_screen`) — an app shown in
+  one pane can report its tree in its own coordinates, not the screen's. On a
+  foldable the runner reads each app's window from SpringBoard, which lists one
+  card per app on screen. Where there is no such list, or the app is drawn
+  smaller than its window, it finds the pane in the screenshot and fits the
+  mapping from the app's own labels (OCR). Every frame it returns is then in
+  whole-screen points, and each touch is checked against the window: a ref or
+  `bundle_id` tap that would land in the other app is refused, as is any ref tap
+  while the window can't be located. `device_info.app_frames` lists each app in
+  front with its window and mapping; `point_width`/`point_height` stay the whole
+  screen. `swipe`, `page` and `scroll` still aim at the screen centre, so in
+  split view swipe by coordinates inside the target pane.
+- **Several displays** (iPhone Duo) — touches name the lit display and carry
+  its orientation, with the points turned into that panel's own grid; a touch
+  without all three is dropped or lands elsewhere. Screen size and screenshots
+  follow the lit panel too. Single-display devices are not affected.
+  `device_info.touch_space` shows the mode, orientation and screen geometry,
+  and tap replies carry `touch` (aimed and injected points).
+  `config{touch_space}` other than `auto` is for diagnosis on a device.
 
 `GET /`, `GET /remote` (browser control page), `GET /stream` (live H.264),
 `GET /logs`, and `GET /logs/history?date=` expose docs, a UI and redacted logs.
